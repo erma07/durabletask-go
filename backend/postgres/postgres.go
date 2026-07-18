@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,6 +33,9 @@ type PostgresOptions struct {
 }
 
 type postgresBackend struct {
+	// LOCAL PATCH(uphillit): dbMu guards db. Start/Stop write it while worker
+	// goroutines read it concurrently; see getDB.
+	dbMu       sync.RWMutex
 	db         *pgxpool.Pool
 	workerName string
 	logger     backend.Logger
@@ -89,8 +93,16 @@ func (be *postgresBackend) CreateTaskHub(ctx context.Context) error {
 		return fmt.Errorf("failed to start the backend: %w", err)
 	}
 
+	// LOCAL PATCH(uphillit): upstream dereferenced be.db here with no nil check
+	// and no synchronisation. be.Start above already released the write lock, so
+	// taking the handle via getDB does not deadlock.
+	db, err := be.getDB()
+	if err != nil {
+		return err
+	}
+
 	// Initialize database
-	if _, err := be.db.Exec(ctx, schema); err != nil {
+	if _, err := db.Exec(ctx, schema); err != nil {
 		be.logger.Error("CreateTaskHub", "failed to initialize the database", err)
 		return fmt.Errorf("failed to initialize the database: %w", err)
 	}
@@ -99,26 +111,31 @@ func (be *postgresBackend) CreateTaskHub(ctx context.Context) error {
 }
 
 func (be *postgresBackend) DeleteTaskHub(ctx context.Context) error {
-	if be.db == nil {
+	// LOCAL PATCH(uphillit): upstream hand-rolled `if be.db == nil` here, an
+	// unsynchronised read of the field Stop writes. getDB releases its read lock
+	// before returning, so the be.Stop below (write lock) does not self-deadlock
+	// on this non-reentrant RWMutex.
+	db, err := be.getDB()
+	if err != nil {
 		return nil
 	}
 
-	_, err := be.db.Exec(ctx, "DROP TABLE IF EXISTS Instances CASCADE")
+	_, err = db.Exec(ctx, "DROP TABLE IF EXISTS Instances CASCADE")
 	if err != nil {
 		be.logger.Error("DeleteTaskHub", "failed to drop Instances table", err)
 		return fmt.Errorf("failed to drop Instances table: %w", err)
 	}
-	_, err = be.db.Exec(ctx, "DROP TABLE IF EXISTS History CASCADE")
+	_, err = db.Exec(ctx, "DROP TABLE IF EXISTS History CASCADE")
 	if err != nil {
 		be.logger.Error("DeleteTaskHub", "failed to drop History table", err)
 		return fmt.Errorf("failed to drop History table: %w", err)
 	}
-	_, err = be.db.Exec(ctx, "DROP TABLE IF EXISTS NewEvents CASCADE")
+	_, err = db.Exec(ctx, "DROP TABLE IF EXISTS NewEvents CASCADE")
 	if err != nil {
 		be.logger.Error("DeleteTaskHub", "failed to drop NewEvents table", err)
 		return fmt.Errorf("failed to drop NewEvents table: %w", err)
 	}
-	_, err = be.db.Exec(ctx, "DROP TABLE IF EXISTS NewTasks CASCADE")
+	_, err = db.Exec(ctx, "DROP TABLE IF EXISTS NewTasks CASCADE")
 	if err != nil {
 		be.logger.Error("DeleteTaskHub", "failed to drop NewTasks table", err)
 		return fmt.Errorf("failed to drop NewTasks table: %w", err)
@@ -134,11 +151,12 @@ func (be *postgresBackend) DeleteTaskHub(ctx context.Context) error {
 
 // AbandonOrchestrationWorkItem implements backend.Backend
 func (be *postgresBackend) AbandonOrchestrationWorkItem(ctx context.Context, wi *backend.OrchestrationWorkItem) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	tx, err := be.db.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
@@ -195,11 +213,12 @@ func (be *postgresBackend) AbandonOrchestrationWorkItem(ctx context.Context, wi 
 
 // CompleteOrchestrationWorkItem implements backend.Backend
 func (be *postgresBackend) CompleteOrchestrationWorkItem(ctx context.Context, wi *backend.OrchestrationWorkItem) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	tx, err := be.db.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
@@ -315,6 +334,22 @@ func (be *postgresBackend) CompleteOrchestrationWorkItem(ctx context.Context, wi
 	if newActivityCount > 0 {
 		builder := strings.Builder{}
 		builder.WriteString("INSERT INTO NewTasks (InstanceID, EventPayload) VALUES ")
+		// NOT a local patch — this is upstream code. Kept as a note only.
+		//
+		// The placeholder stride must be 2, matching the two columns inserted per
+		// row. Up to and including the v0.6.0 tag (8981c0e) upstream emitted
+		// 3*i+1/3*i+2 here, which skips a placeholder index every row; the skipped
+		// $3 is then never referenced, so Postgres cannot infer its type at Prepare
+		// and rejects any multi-row insert with 42P18 (indeterminate parameter
+		// type) — i.e. it broke every parallel activity fan-out.
+		//
+		// Upstream fixed it in f154359 (PR #98, 2025-05-23), which lands AFTER the
+		// v0.6.0 tag; this branch vendors past it, so the correct 2* form arrives
+		// from upstream with nothing local applied. (go.mod still *requires*
+		// v0.6.0, but line 154 replaces it with this submodule, so the required
+		// version string is inert — what builds is this tree.) A future re-vendor
+		// therefore needs no patch re-applied here; just don't regress below
+		// f154359.
 		for i := 0; i < newActivityCount; i++ {
 			fmt.Fprintf(&builder, "($%d, $%d)", 2*i+1, 2*i+2)
 			if i < newActivityCount-1 {
@@ -434,11 +469,12 @@ func (be *postgresBackend) CompleteOrchestrationWorkItem(ctx context.Context, wi
 
 // CreateOrchestrationInstance implements backend.Backend
 func (be *postgresBackend) CreateOrchestrationInstance(ctx context.Context, e *backend.HistoryEvent, opts ...backend.OrchestrationIdReusePolicyOptions) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	tx, err := be.db.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to start transaction: %w", err)
 	}
@@ -658,12 +694,19 @@ func (be *postgresBackend) AddNewOrchestrationEvent(ctx context.Context, iid api
 		return backend.ErrNilEventTimestamp
 	}
 
+	// LOCAL PATCH(uphillit): upstream used be.db here with no ensureDB and no
+	// nil check whatsoever.
+	db, err := be.getDB()
+	if err != nil {
+		return err
+	}
+
 	eventPayload, err := backend.MarshalHistoryEvent(e)
 	if err != nil {
 		return err
 	}
 
-	_, err = be.db.Exec(
+	_, err = db.Exec(
 		ctx,
 		`INSERT INTO NewEvents (InstanceID, EventPayload) VALUES ($1, $2)`,
 		string(iid),
@@ -679,11 +722,12 @@ func (be *postgresBackend) AddNewOrchestrationEvent(ctx context.Context, iid api
 
 // GetOrchestrationMetadata implements backend.Backend
 func (be *postgresBackend) GetOrchestrationMetadata(ctx context.Context, iid api.InstanceID) (*api.OrchestrationMetadata, error) {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return nil, err
 	}
 
-	row := be.db.QueryRow(
+	row := db.QueryRow(
 		ctx,
 		`SELECT InstanceID, Name, RuntimeStatus, CreatedTime, LastUpdatedTime, Input, Output, CustomStatus, FailureDetails
 		FROM Instances WHERE InstanceID = $1`,
@@ -701,7 +745,7 @@ func (be *postgresBackend) GetOrchestrationMetadata(ctx context.Context, iid api
 	var failureDetails *protos.TaskFailureDetails
 
 	var failureDetailsPayload []byte
-	err := row.Scan(&instanceID, &name, &runtimeStatus, &createdAt, &lastUpdatedAt, &input, &output, &customStatus, &failureDetailsPayload)
+	err = row.Scan(&instanceID, &name, &runtimeStatus, &createdAt, &lastUpdatedAt, &input, &output, &customStatus, &failureDetailsPayload)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, api.ErrInstanceNotFound
 	} else if err != nil {
@@ -743,11 +787,12 @@ func (be *postgresBackend) GetOrchestrationMetadata(ctx context.Context, iid api
 
 // GetOrchestrationRuntimeState implements backend.Backend
 func (be *postgresBackend) GetOrchestrationRuntimeState(ctx context.Context, wi *backend.OrchestrationWorkItem) (*backend.OrchestrationRuntimeState, error) {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return nil, err
 	}
 
-	rows, err := be.db.Query(
+	rows, err := db.Query(
 		ctx,
 		"SELECT EventPayload FROM History WHERE InstanceID = $1 ORDER BY SequenceNumber ASC",
 		string(wi.InstanceID),
@@ -778,11 +823,12 @@ func (be *postgresBackend) GetOrchestrationRuntimeState(ctx context.Context, wi 
 
 // GetOrchestrationWorkItem implements backend.Backend
 func (be *postgresBackend) GetOrchestrationWorkItem(ctx context.Context) (*backend.OrchestrationWorkItem, error) {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return nil, err
 	}
 
-	tx, err := be.db.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -888,7 +934,8 @@ func (be *postgresBackend) GetOrchestrationWorkItem(ctx context.Context) (*backe
 }
 
 func (be *postgresBackend) GetActivityWorkItem(ctx context.Context) (*backend.ActivityWorkItem, error) {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return nil, err
 	}
 
@@ -899,7 +946,7 @@ func (be *postgresBackend) GetActivityWorkItem(ctx context.Context) (*backend.Ac
 	// the longest activity.
 	newLockExpiration := now.Add(be.options.ActivityLockTimeout)
 
-	row := be.db.QueryRow(
+	row := db.QueryRow(
 		ctx,
 		`UPDATE NewTasks SET LockedBy = $1, LockExpiration = $2, DequeueCount = DequeueCount + 1
 		WHERE SequenceNumber = (
@@ -942,11 +989,12 @@ func (be *postgresBackend) GetActivityWorkItem(ctx context.Context) (*backend.Ac
 }
 
 func (be *postgresBackend) CompleteActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	tx, err := be.db.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
@@ -982,11 +1030,12 @@ func (be *postgresBackend) CompleteActivityWorkItem(ctx context.Context, wi *bac
 }
 
 func (be *postgresBackend) AbandonActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	dbResult, err := be.db.Exec(
+	dbResult, err := db.Exec(
 		ctx,
 		"UPDATE NewTasks SET LockedBy = NULL, LockExpiration = NULL WHERE SequenceNumber = $1 AND LockedBy = $2",
 		wi.SequenceNumber,
@@ -1007,11 +1056,12 @@ func (be *postgresBackend) AbandonActivityWorkItem(ctx context.Context, wi *back
 }
 
 func (be *postgresBackend) PurgeOrchestrationState(ctx context.Context, id api.InstanceID) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	tx, err := be.db.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
@@ -1029,6 +1079,10 @@ func (be *postgresBackend) PurgeOrchestrationState(ctx context.Context, id api.I
 
 // Start implements backend.Backend
 func (be *postgresBackend) Start(ctx context.Context) error {
+	// LOCAL PATCH(uphillit): guard the db field (see getDB).
+	be.dbMu.Lock()
+	defer be.dbMu.Unlock()
+
 	if be.db == nil {
 		pool, err := pgxpool.NewWithConfig(ctx, be.options.PgOptions)
 		if err != nil {
@@ -1043,19 +1097,71 @@ func (be *postgresBackend) Start(ctx context.Context) error {
 
 // Stop implements backend.Backend
 func (be *postgresBackend) Stop(context.Context) error {
-	if be.db != nil {
-		be.db.Close()
-		be.db = nil
+	// LOCAL PATCH(uphillit): swap the pool out under the lock, then close it
+	// OUTSIDE the lock, in the background.
+	//
+	// pgxpool.Pool.Close blocks until every in-flight resource has been returned
+	// and destroyed (it waits on the pool's internal destruct WaitGroup). Closing
+	// while holding dbMu therefore had two bad effects: taskhub.Shutdown's
+	// ctx-bounded drain escaped a wedged work item only to block here instead —
+	// the hang moved one line down rather than going away — and any straggler
+	// calling getDB() blocked on RLock for that whole duration instead of failing
+	// fast.
+	//
+	// Nil-ing the field under the lock is what actually makes the backend
+	// unusable, and that part is immediate: every subsequent getDB returns
+	// ErrNotInitialized straight away. The physical teardown is best-effort
+	// cleanup, so it is detached rather than allowed to hold shutdown hostage.
+	//
+	// Tradeoff, chosen deliberately: backgrounding keeps Shutdown bounded (the
+	// point of the ctx race in taskhub.Shutdown) at the cost of not observing
+	// close completion — the process may exit with the pool still draining, and
+	// a rapid Stop/Start cycle may briefly hold two pools. Both are acceptable at
+	// shutdown; a synchronous Close here would be deterministic but would
+	// reintroduce the unbounded hang. The swapped-out pool is unreachable from
+	// the backend, so no NEW handle to it can be handed out after this point —
+	// but a straggler that grabbed a handle before the swap still holds one and
+	// may use it after Close. That is safe rather than guaranteed-absent:
+	// pgxpool returns ErrClosedPool, an error, not a panic. See getDB below.
+	be.dbMu.Lock()
+	db := be.db
+	be.db = nil
+	be.dbMu.Unlock()
+
+	if db != nil {
+		go db.Close()
 	}
 
 	return nil
 }
 
-func (be *postgresBackend) ensureDB() error {
+// LOCAL PATCH(uphillit): getDB replaces the ensureDB()-then-touch-be.db idiom.
+//
+// Upstream did `if err := be.ensureDB(); err != nil { ... }` and then used be.db
+// directly. That was a data race (be.db is written by Stop with no
+// synchronisation while worker goroutines read it) and a TOCTOU nil pointer
+// dereference: Stop could nil the field between the check and the use. Handing
+// back a *pgxpool.Pool copy closes the deref structurally.
+//
+// This is the PRODUCTION backend (see internal/worker/engine/engine.go), so it
+// carries the real-world version of the shutdown race the sqlite backend
+// exhibits under -race in tests.
+//
+// Unlike sqlite, Stop here also Close()s the pool, so a caller holding a handle
+// across a Stop can still lose the race. That degrades safely: pgxpool returns
+// a "closed pool" error rather than panicking. The read lock is deliberately
+// not held for the query duration, so that a slow query cannot delay the
+// pointer swap in Stop. Note this does NOT stop pgxpool.Pool.Close itself from
+// waiting on in-flight resources — it always does — which is exactly why Stop
+// performs that Close outside the lock and off the shutdown path.
+func (be *postgresBackend) getDB() (*pgxpool.Pool, error) {
+	be.dbMu.RLock()
+	defer be.dbMu.RUnlock()
+
 	if be.db == nil {
-		return backend.ErrNotInitialized
+		return nil, backend.ErrNotInitialized
 	}
-	return nil
+	return be.db, nil
 }
 
 func (be *postgresBackend) String() string {

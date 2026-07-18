@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,7 +33,10 @@ type SqliteOptions struct {
 }
 
 type sqliteBackend struct {
-	dsn        string
+	dsn string
+	// LOCAL PATCH(uphillit): dbMu guards db. Start/Stop write it while worker
+	// goroutines read it concurrently; see getDB.
+	dbMu       sync.RWMutex
 	db         *sql.DB
 	workerName string
 	logger     backend.Logger
@@ -92,8 +96,16 @@ func (be *sqliteBackend) CreateTaskHub(ctx context.Context) error {
 		return fmt.Errorf("failed to start the backend: %w", err)
 	}
 
+	// LOCAL PATCH(uphillit): upstream dereferenced be.db here with no nil check
+	// and no synchronisation at all. Take the handle via getDB instead. Note
+	// be.Start above already released the write lock, so this does not deadlock.
+	db, err := be.getDB()
+	if err != nil {
+		return err
+	}
+
 	// Initialize database
-	if _, err := be.db.Exec(schema); err != nil {
+	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("failed to initialize the database: %w", err)
 	}
 
@@ -101,7 +113,11 @@ func (be *sqliteBackend) CreateTaskHub(ctx context.Context) error {
 }
 
 func (be *sqliteBackend) DeleteTaskHub(ctx context.Context) error {
-	if be.db == nil {
+	// LOCAL PATCH(uphillit): upstream hand-rolled `if be.db == nil` here, an
+	// unsynchronised read of the same field Stop writes. getDB releases its read
+	// lock before returning, so the be.Stop below (which takes the write lock)
+	// does not self-deadlock on this non-reentrant RWMutex.
+	if _, err := be.getDB(); err != nil {
 		return nil
 	}
 
@@ -128,11 +144,12 @@ func (be *sqliteBackend) DeleteTaskHub(ctx context.Context) error {
 
 // AbandonOrchestrationWorkItem implements backend.Backend
 func (be *sqliteBackend) AbandonOrchestrationWorkItem(ctx context.Context, wi *backend.OrchestrationWorkItem) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	tx, err := be.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -189,11 +206,12 @@ func (be *sqliteBackend) AbandonOrchestrationWorkItem(ctx context.Context, wi *b
 
 // CompleteOrchestrationWorkItem implements backend.Backend
 func (be *sqliteBackend) CompleteOrchestrationWorkItem(ctx context.Context, wi *backend.OrchestrationWorkItem) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	tx, err := be.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -403,11 +421,12 @@ func (be *sqliteBackend) CompleteOrchestrationWorkItem(ctx context.Context, wi *
 
 // CreateOrchestrationInstance implements backend.Backend
 func (be *sqliteBackend) CreateOrchestrationInstance(ctx context.Context, e *backend.HistoryEvent, opts ...backend.OrchestrationIdReusePolicyOptions) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	tx, err := be.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to start transaction: %w", err)
 	}
@@ -631,12 +650,19 @@ func (be *sqliteBackend) AddNewOrchestrationEvent(ctx context.Context, iid api.I
 		return backend.ErrNilEventTimestamp
 	}
 
+	// LOCAL PATCH(uphillit): upstream used be.db here with no ensureDB and no
+	// nil check whatsoever.
+	db, err := be.getDB()
+	if err != nil {
+		return err
+	}
+
 	eventPayload, err := backend.MarshalHistoryEvent(e)
 	if err != nil {
 		return err
 	}
 
-	_, err = be.db.ExecContext(
+	_, err = db.ExecContext(
 		ctx,
 		`INSERT INTO NewEvents ([InstanceID], [EventPayload]) VALUES (?, ?)`,
 		string(iid),
@@ -652,18 +678,19 @@ func (be *sqliteBackend) AddNewOrchestrationEvent(ctx context.Context, iid api.I
 
 // GetOrchestrationMetadata implements backend.Backend
 func (be *sqliteBackend) GetOrchestrationMetadata(ctx context.Context, iid api.InstanceID) (*api.OrchestrationMetadata, error) {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return nil, err
 	}
 
-	row := be.db.QueryRowContext(
+	row := db.QueryRowContext(
 		ctx,
 		`SELECT [InstanceID], [Name], [RuntimeStatus], [CreatedTime], [LastUpdatedTime], [Input], [Output], [CustomStatus], [FailureDetails]
 		FROM Instances WHERE [InstanceID] = ?`,
 		string(iid),
 	)
 
-	err := row.Err()
+	err = row.Err()
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, api.ErrInstanceNotFound
 	} else if err != nil {
@@ -723,11 +750,12 @@ func (be *sqliteBackend) GetOrchestrationMetadata(ctx context.Context, iid api.I
 
 // GetOrchestrationRuntimeState implements backend.Backend
 func (be *sqliteBackend) GetOrchestrationRuntimeState(ctx context.Context, wi *backend.OrchestrationWorkItem) (*backend.OrchestrationRuntimeState, error) {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return nil, err
 	}
 
-	rows, err := be.db.QueryContext(
+	rows, err := db.QueryContext(
 		ctx,
 		"SELECT [EventPayload] FROM History WHERE [InstanceID] = ? ORDER BY [SequenceNumber] ASC",
 		string(wi.InstanceID),
@@ -757,11 +785,12 @@ func (be *sqliteBackend) GetOrchestrationRuntimeState(ctx context.Context, wi *b
 
 // GetOrchestrationWorkItem implements backend.Backend
 func (be *sqliteBackend) GetOrchestrationWorkItem(ctx context.Context) (*backend.OrchestrationWorkItem, error) {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return nil, err
 	}
 
-	tx, err := be.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -856,17 +885,19 @@ func (be *sqliteBackend) GetOrchestrationWorkItem(ctx context.Context) (*backend
 }
 
 func (be *sqliteBackend) GetActivityWorkItem(ctx context.Context) (*backend.ActivityWorkItem, error) {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return nil, err
 	}
 
 	now := time.Now().UTC()
-	// Activity work-items use the ActivityLockTimeout (activities can run far
-	// longer than orchestration turns) — not the orchestration timeout. Locks
-	// are not renewed, so this must exceed the longest activity.
+	// LOCAL PATCH(uphillit): activity work-items use the ActivityLockTimeout
+	// (activities can run far longer than orchestration turns) — not the
+	// orchestration timeout upstream used here. Locks are not renewed, so this
+	// must exceed the longest activity.
 	newLockExpiration := now.Add(be.options.ActivityLockTimeout)
 
-	row := be.db.QueryRowContext(
+	row := db.QueryRowContext(
 		ctx,
 		`UPDATE NewTasks SET [LockedBy] = ?, [LockExpiration] = ?, [DequeueCount] = [DequeueCount] + 1
 		WHERE [SequenceNumber] = (
@@ -912,11 +943,12 @@ func (be *sqliteBackend) GetActivityWorkItem(ctx context.Context) (*backend.Acti
 }
 
 func (be *sqliteBackend) CompleteActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	tx, err := be.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -952,11 +984,12 @@ func (be *sqliteBackend) CompleteActivityWorkItem(ctx context.Context, wi *backe
 }
 
 func (be *sqliteBackend) AbandonActivityWorkItem(ctx context.Context, wi *backend.ActivityWorkItem) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	dbResult, err := be.db.ExecContext(
+	dbResult, err := db.ExecContext(
 		ctx,
 		"UPDATE NewTasks SET [LockedBy] = NULL, [LockExpiration] = NULL WHERE [SequenceNumber] = ? AND [LockedBy] = ?",
 		wi.SequenceNumber,
@@ -977,11 +1010,12 @@ func (be *sqliteBackend) AbandonActivityWorkItem(ctx context.Context, wi *backen
 }
 
 func (be *sqliteBackend) PurgeOrchestrationState(ctx context.Context, id api.InstanceID) error {
-	if err := be.ensureDB(); err != nil {
+	db, err := be.getDB()
+	if err != nil {
 		return err
 	}
 
-	tx, err := be.db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -999,6 +1033,10 @@ func (be *sqliteBackend) PurgeOrchestrationState(ctx context.Context, id api.Ins
 
 // Start implements backend.Backend
 func (be *sqliteBackend) Start(context.Context) error {
+	// LOCAL PATCH(uphillit): guard the db field (see getDB).
+	be.dbMu.Lock()
+	defer be.dbMu.Unlock()
+
 	if be.db == nil {
 		db, err := sql.Open("sqlite", be.dsn)
 		if err != nil {
@@ -1019,18 +1057,47 @@ func (be *sqliteBackend) Start(context.Context) error {
 
 // Stop implements backend.Backend
 func (be *sqliteBackend) Stop(context.Context) error {
-	if be.db != nil {
-		be.db = nil
-	}
+	// LOCAL PATCH(uphillit): guard the db field (see getDB).
+	//
+	// Deliberately does NOT Close() the *sql.DB, matching upstream. That leaks a
+	// handle per Start/Stop cycle, but the omission is load-bearing for getDB's
+	// safety argument: because the handle is only dropped and never closed, a
+	// caller that grabbed it just before Stop can keep using it safely instead of
+	// hitting a use-after-close. Adding a Close here would require holding dbMu
+	// for the whole query duration at every call site (see getDB), so do not
+	// "tidy" this without reworking that.
+	be.dbMu.Lock()
+	defer be.dbMu.Unlock()
+
+	be.db = nil
 
 	return nil
 }
 
-func (be *sqliteBackend) ensureDB() error {
+// LOCAL PATCH(uphillit): getDB replaces the ensureDB()-then-touch-be.db idiom.
+//
+// Upstream code did `if err := be.ensureDB(); err != nil { ... }` and then used
+// be.db directly. That was both a data race (be.db is written by Stop with no
+// synchronisation while worker goroutines read it) and, worse, a TOCTOU nil
+// pointer dereference: Stop could nil the field in between the check and the
+// use, so the following db.QueryRowContext would dereference nil. Handing
+// the caller its own *sql.DB copy closes the deref structurally — the local
+// handle cannot be nil'd out from underneath the caller — rather than relying
+// on all ~14 query sites remembering to hold a lock.
+//
+// The read lock is released before the query runs, which is safe precisely
+// because Stop only drops the pointer and never calls db.Close(); the handle
+// stays usable for any caller that already grabbed it. If anyone ever adds a
+// db.Close() to Stop, this becomes a use-after-close and the lock must instead
+// be held for the whole query.
+func (be *sqliteBackend) getDB() (*sql.DB, error) {
+	be.dbMu.RLock()
+	defer be.dbMu.RUnlock()
+
 	if be.db == nil {
-		return backend.ErrNotInitialized
+		return nil, backend.ErrNotInitialized
 	}
-	return nil
+	return be.db, nil
 }
 
 func (be *sqliteBackend) String() string {
