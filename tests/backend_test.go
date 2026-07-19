@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/microsoft/durabletask-go/backend/postgres"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"testing"
@@ -24,8 +25,56 @@ var (
 	ctx                   = context.Background()
 	logger                = backend.DefaultLogger()
 	sqliteInMemoryOptions = sqlite.NewSqliteOptions("")
-	sqliteFileOptions     = sqlite.NewSqliteOptions("test.sqlite3")
+
+	// LOCAL PATCH(uphillit): the file-backed sqlite fixture gets a path unique to
+	// this test PROCESS, instead of a fixed ./test.sqlite3 in the package
+	// directory.
+	//
+	// The fixed path turned the fixture into shared mutable state ACROSS runs.
+	// Nothing removed the file when a run ended, and sqliteBackend.DeleteTaskHub
+	// — which initTest calls to get a clean slate — returns early WITHOUT
+	// removing anything when the backend is not currently started, which is the
+	// state of every backend at the first initTest of a fresh process. So a
+	// test.sqlite3 left behind by an earlier run (a crash, an interrupt, or any
+	// partial `go test -run ...` selection) was silently ADOPTED by the next run
+	// rather than recreated, and the next full run failed with "attempt to write
+	// a readonly database" and a nil dereference that had nothing to do with the
+	// code under test. Because the file is gitignored it did not show up in
+	// `git status` either, so the failure looked like a flake in whatever had
+	// most recently changed.
+	//
+	// A per-process path makes that adoption impossible: this run cannot inherit
+	// another run's database, so a stale file can no longer turn into a false
+	// alarm for anyone. os.TempDir keeps the artifact out of the package
+	// directory, and TestMain removes it. The pid/nanosecond pair (rather than
+	// os.MkdirTemp) keeps this an ordinary, failure-free package-level
+	// initialiser — it runs before TestMain, so it has nowhere to report an
+	// error to.
+	sqliteFileOptions = sqlite.NewSqliteOptions(filepath.Join(os.TempDir(),
+		fmt.Sprintf("dtgo-test-%d-%d.sqlite3", os.Getpid(), time.Now().UnixNano())))
 )
+
+// TestMain removes the file-backed sqlite fixture on the way out.
+//
+// DeleteTaskHub only removes the file when the backend is running, so whichever
+// test happened to run last does not reliably clean up. Removing it here means
+// no run leaves an artifact behind for the next one to trip over — the other
+// half of the per-process path above.
+func TestMain(m *testing.M) {
+	code := m.Run()
+
+	// The -wal and -shm sidecars only exist if a journal mode that uses them is
+	// ever enabled; removing them unconditionally costs nothing and keeps this
+	// correct if that changes.
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(sqliteFileOptions.FilePath + suffix); err != nil && !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "warning: failed to remove sqlite test artifact %s%s: %v\n",
+				sqliteFileOptions.FilePath, suffix, err)
+		}
+	}
+
+	os.Exit(code)
+}
 
 func getRunnableBackends() []backend.Backend {
 	var runnableBackends []backend.Backend
